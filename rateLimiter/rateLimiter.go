@@ -34,17 +34,85 @@ type WindowCounter struct {
 
 // ClientManager holds all the buckets and windows
 type ClientManager struct {
-	clients map[string]*TokenBucket
-	windows map[string]*WindowCounter
-	sliding map[string]*SlidingLog
-	mu      sync.RWMutex // Mutex to protect the maps
+	clients        map[string]*TokenBucket
+	windows        map[string]*WindowCounter
+	sliding        map[string]*SlidingLog
+	slidingWindows map[string]*SlidingWindow
+	mu             sync.RWMutex // Mutex to protect the maps
 }
 
 // Global manager instance
 var manager = ClientManager{
-	clients: make(map[string]*TokenBucket),
-	windows: make(map[string]*WindowCounter),
-	sliding: make(map[string]*SlidingLog),
+	clients:        make(map[string]*TokenBucket),
+	windows:        make(map[string]*WindowCounter),
+	sliding:        make(map[string]*SlidingLog),
+	slidingWindows: make(map[string]*SlidingWindow),
+}
+
+// SlidingWindow holds current and previous window counts for an IP
+type SlidingWindow struct {
+	currentCount int
+	prevCount    int
+	windowStart  time.Time
+	mu           sync.Mutex
+}
+
+// SlidingWindowCounter implements the sliding-window counter algorithm.
+// It keeps counts for the current and previous fixed windows and computes
+// a weighted sum based on how far we are into the current window.
+func (cm *ClientManager) SlidingWindowCounter(ip string) bool {
+	cm.mu.Lock()
+	sw, exists := cm.slidingWindows[ip]
+	if !exists {
+		sw = &SlidingWindow{
+			currentCount: 0,
+			prevCount:    0,
+			windowStart:  time.Now(),
+		}
+		cm.slidingWindows[ip] = sw
+	}
+	cm.mu.Unlock()
+
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+
+	now := time.Now()
+	windowSize := float64(WindowSecs)
+	elapsed := now.Sub(sw.windowStart).Seconds()
+
+	if elapsed >= windowSize {
+		// Determine how many windows have passed since windowStart
+		windowsPassed := int(elapsed / windowSize)
+		if windowsPassed >= 2 {
+			// too much time passed: reset counts
+			sw.prevCount = 0
+			sw.currentCount = 0
+		} else {
+			// shift current into previous
+			sw.prevCount = sw.currentCount
+			sw.currentCount = 0
+		}
+		// start a fresh current window at 'now'
+		sw.windowStart = now
+		elapsed = 0
+	}
+
+	fraction := elapsed / windowSize // fraction of current window elapsed
+	if fraction < 0 {
+		fraction = 0
+	}
+	if fraction > 1 {
+		fraction = 1
+	}
+
+	weightPrev := 1 - fraction
+	weighted := float64(sw.currentCount) + weightPrev*float64(sw.prevCount)
+
+	if weighted < Capacity {
+		sw.currentCount++
+		return true
+	}
+	return false
 }
 
 // SlidingLog keeps a timestamped log of recent requests for an IP
@@ -171,6 +239,8 @@ func (cm *ClientManager) Allow(ip string, alg string) bool {
 		return cm.FixedWindow(ip)
 	case "slidingLog":
 		return cm.SlidingLog(ip)
+	case "slidingWindow":
+		return cm.SlidingWindowCounter(ip)
 	default:
 		return cm.Bucket(ip)
 	}
@@ -201,7 +271,7 @@ func main() {
 	// CLI flags: listen address for this proxy, upstream backend URL, and algorithm
 	listen := flag.String("listen", ":9090", "listen address for rate-limiter proxy")
 	upstream := flag.String("upstream", "http://localhost:8080", "upstream backend URL")
-	alg := flag.String("alg", "bucket", "algorithm to use: bucket|fixedWindow|slidingLog")
+	alg := flag.String("alg", "bucket", "algorithm to use: bucket|fixedWindow|slidingLog|slidingWindow")
 	flag.Parse()
 
 	target, err := url.Parse(*upstream)
