@@ -36,6 +36,7 @@ type WindowCounter struct {
 type ClientManager struct {
 	clients map[string]*TokenBucket
 	windows map[string]*WindowCounter
+	sliding map[string]*SlidingLog
 	mu      sync.RWMutex // Mutex to protect the maps
 }
 
@@ -43,6 +44,53 @@ type ClientManager struct {
 var manager = ClientManager{
 	clients: make(map[string]*TokenBucket),
 	windows: make(map[string]*WindowCounter),
+	sliding: make(map[string]*SlidingLog),
+}
+
+// SlidingLog keeps a timestamped log of recent requests for an IP
+type SlidingLog struct {
+	timestamps []time.Time
+	mu         sync.Mutex
+}
+
+// SlidingLog algorithm: keep timestamps within a sliding window and
+// allow the request if the number of timestamps in the window is < Capacity
+func (cm *ClientManager) SlidingLog(ip string) bool {
+	// get or create log
+	cm.mu.Lock()
+	sl, exists := cm.sliding[ip]
+	if !exists {
+		sl = &SlidingLog{
+			timestamps: make([]time.Time, 0, int(Capacity)),
+		}
+		cm.sliding[ip] = sl
+	}
+	cm.mu.Unlock()
+
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+
+	now := time.Now()
+	cutoff := now.Add(-time.Duration(WindowSecs) * time.Second)
+
+	// Evict old timestamps (timestamps are kept in chronological order)
+	i := 0
+	for i < len(sl.timestamps) && sl.timestamps[i].Before(cutoff) {
+		i++
+	}
+	if i > 0 {
+		// slice to keep only recent timestamps
+		sl.timestamps = append([]time.Time(nil), sl.timestamps[i:]...)
+	}
+
+	if len(sl.timestamps) < int(Capacity) {
+		// allow and record
+		sl.timestamps = append(sl.timestamps, now)
+		return true
+	}
+
+	// would exceed capacity
+	return false
 }
 
 // Bucket is the previous token-bucket implementation (renamed from Allow)
@@ -116,11 +164,13 @@ func (cm *ClientManager) FixedWindow(ip string) bool {
 	return false
 }
 
-// Allow dispatches to the chosen algorithm: "bucket" or "fixedWindow"
+// Allow dispatches to the chosen algorithm: "bucket", "fixedWindow", or "slidingLog"
 func (cm *ClientManager) Allow(ip string, alg string) bool {
 	switch alg {
 	case "fixedWindow":
 		return cm.FixedWindow(ip)
+	case "slidingLog":
+		return cm.SlidingLog(ip)
 	default:
 		return cm.Bucket(ip)
 	}
@@ -151,7 +201,7 @@ func main() {
 	// CLI flags: listen address for this proxy, upstream backend URL, and algorithm
 	listen := flag.String("listen", ":9090", "listen address for rate-limiter proxy")
 	upstream := flag.String("upstream", "http://localhost:8080", "upstream backend URL")
-	alg := flag.String("alg", "bucket", "algorithm to use: bucket|fixedWindow")
+	alg := flag.String("alg", "bucket", "algorithm to use: bucket|fixedWindow|slidingLog")
 	flag.Parse()
 
 	target, err := url.Parse(*upstream)
