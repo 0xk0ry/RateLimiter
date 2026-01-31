@@ -15,6 +15,7 @@ import (
 const (
 	Capacity   = 10.0
 	RefillRate = 1.0
+	WindowSecs = 1 // fixed-window size in seconds
 )
 
 // TokenBucket represents the state for a single user (IP)
@@ -24,18 +25,28 @@ type TokenBucket struct {
 	mu         sync.Mutex // Mutex to protect this specific bucket
 }
 
-// ClientManager holds all the buckets
+// WindowCounter tracks requests in a fixed time window
+type WindowCounter struct {
+	count       int
+	windowStart time.Time
+	mu          sync.Mutex
+}
+
+// ClientManager holds all the buckets and windows
 type ClientManager struct {
 	clients map[string]*TokenBucket
-	mu      sync.RWMutex // Mutex to protect the map itself
+	windows map[string]*WindowCounter
+	mu      sync.RWMutex // Mutex to protect the maps
 }
 
 // Global manager instance
 var manager = ClientManager{
 	clients: make(map[string]*TokenBucket),
+	windows: make(map[string]*WindowCounter),
 }
 
-func (cm *ClientManager) Allow(ip string) bool {
+// Bucket is the previous token-bucket implementation (renamed from Allow)
+func (cm *ClientManager) Bucket(ip string) bool {
 	// Get or Create the Bucket
 	cm.mu.Lock()
 	bucket, exists := cm.clients[ip]
@@ -71,16 +82,61 @@ func (cm *ClientManager) Allow(ip string) bool {
 	return false
 }
 
-func rateLimiter(next http.HandlerFunc) http.HandlerFunc {
+// FixedWindow implements a simple fixed-window counter per IP
+func (cm *ClientManager) FixedWindow(ip string) bool {
+	cm.mu.Lock()
+	wc, exists := cm.windows[ip]
+	if !exists {
+		wc = &WindowCounter{
+			count:       1,
+			windowStart: time.Now(),
+		}
+		cm.windows[ip] = wc
+		cm.mu.Unlock()
+		return true
+	}
+	cm.mu.Unlock()
+
+	wc.mu.Lock()
+	defer wc.mu.Unlock()
+
+	now := time.Now()
+	if now.Sub(wc.windowStart) >= time.Duration(WindowSecs)*time.Second {
+		// New window
+		wc.windowStart = now
+		wc.count = 1
+		return true
+	}
+
+	if wc.count < int(Capacity) {
+		wc.count++
+		return true
+	}
+
+	return false
+}
+
+// Allow dispatches to the chosen algorithm: "bucket" or "fixedWindow"
+func (cm *ClientManager) Allow(ip string, alg string) bool {
+	switch alg {
+	case "fixedWindow":
+		return cm.FixedWindow(ip)
+	default:
+		return cm.Bucket(ip)
+	}
+}
+
+// rateLimiter middleware; caller should pass the desired algorithm name
+func rateLimiter(next http.HandlerFunc, alg string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		//! Stripping port for VUs as each VUs has their own port
+		// Stripping port for VUs as each VU has their own port
 		host, port, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil {
 			host = r.RemoteAddr
 			port = ""
 		}
 
-		if manager.Allow(host) {
+		if manager.Allow(host, alg) {
 			next(w, r)
 		} else {
 			fmt.Printf("429 Too Many Requests - oversending from %s:%s\n", host, port)
@@ -92,9 +148,10 @@ func rateLimiter(next http.HandlerFunc) http.HandlerFunc {
 // 5. SERVER SETUP
 
 func main() {
-	// CLI flags: listen address for this proxy, and upstream backend URL
+	// CLI flags: listen address for this proxy, upstream backend URL, and algorithm
 	listen := flag.String("listen", ":9090", "listen address for rate-limiter proxy")
 	upstream := flag.String("upstream", "http://localhost:8080", "upstream backend URL")
+	alg := flag.String("alg", "bucket", "algorithm to use: bucket|fixedWindow")
 	flag.Parse()
 
 	target, err := url.Parse(*upstream)
@@ -112,7 +169,7 @@ func main() {
 			port = ""
 		}
 
-		if manager.Allow(host) {
+		if manager.Allow(host, *alg) {
 			proxy.ServeHTTP(w, r)
 			return
 		}
@@ -121,6 +178,6 @@ func main() {
 		http.Error(w, "429 Too Many Requests", http.StatusTooManyRequests)
 	})
 
-	log.Printf("Rate-limiter proxy listening on %s, forwarding to %s", *listen, target.String())
+	log.Printf("Rate-limiter proxy listening on %s, forwarding to %s (alg=%s)", *listen, target.String(), *alg)
 	log.Fatal(http.ListenAndServe(*listen, nil))
 }
